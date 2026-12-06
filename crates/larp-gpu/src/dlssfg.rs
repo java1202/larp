@@ -1963,6 +1963,7 @@ pub(crate) fn present(
     window: [u32; 2],
     format: DXGI_FORMAT,
     plain: bool,
+    mut proxy: Option<&mut crate::fsrfg::Proxy>,
 ) -> bool {
     // The frame's colour without the interface: this present's texture joins the
     // ring of textures the title presents, and the first copy submitted for it
@@ -2041,6 +2042,13 @@ pub(crate) fn present(
         }
     }
     let failed = &FAILED[generator.index()];
+    // AMD's swap chain (`LARP_FSR_PROXY=1`) generates and paces for FSR's
+    // one frame where the picture is the window's size; for anything else
+    // it presents as a plain swap chain does.
+    let use_proxy = proxy.is_some() && generator == Generator::Fsr && each == 1 && window == size;
+    if let Some(proxy) = proxy.as_deref_mut().filter(|_| !use_proxy) {
+        proxy.disable(p.swap_chain.as_raw());
+    }
     let picture = (size[0], size[1], format.0);
     let wanted = Made {
         generator,
@@ -2075,8 +2083,17 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
+    // For AMD's swap chain: the context's flags, and a texture of the
+    // proxy's own for the colour without the interface. The swap chain
+    // reads it at and after the present, when ours is written again by
+    // the title's next frame (and is a copy's destination at rest).
+    let proxy_flags = wanted.flags | crate::fsrfg::proxy_flags(format);
+    let proxy_hudless = match (proxy.as_deref_mut().filter(|_| use_proxy), &hudless) {
+        (Some(proxy), Some(source)) => proxy.hudless_slot(source, size, format, swap_chain),
+        _ => None,
+    };
     let ran = p.run(host, |list| {
-        if feature.is_none() {
+        if !use_proxy && feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
             feature = made.clone().flatten();
         }
@@ -2105,7 +2122,42 @@ pub(crate) fn present(
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             )]);
-            if let Some(feature) = &feature {
+            if let Some(proxy) = proxy.as_deref_mut().filter(|_| use_proxy) {
+                if let (Some(slot), Some(source)) = (&proxy_hudless, &hudless) {
+                    list.ResourceBarrier(&[
+                        transition(source, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        transition(slot, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                    ]);
+                    list.CopyResource(slot, source);
+                    list.ResourceBarrier(&[
+                        transition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                        transition(slot, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                    ]);
+                }
+                let [right, up, forward, position] = view.axes();
+                let frame = crate::fsrfg::Frame {
+                    swap_chain,
+                    depth: &inputs.copies.depth,
+                    vectors: &inputs.copies.vectors,
+                    picture: &pictures.kept,
+                    output: &pictures.generated[0],
+                    size,
+                    format,
+                    render: inputs.render,
+                    jitter: inputs.jitter,
+                    vectors_scale: inputs.vectors_scale,
+                    planes: inputs.planes,
+                    fov: inputs.fov,
+                    frame_ms,
+                    reset,
+                    position,
+                    up,
+                    right,
+                    forward,
+                    hudless: proxy_hudless.as_ref(),
+                };
+                failure = proxy.prepare(list, &frame, proxy_flags).err();
+            } else if let Some(feature) = &feature {
                 let to_write: Vec<_> = pictures
                     .generated
                     .iter()
@@ -2240,7 +2292,10 @@ pub(crate) fn present(
         );
         return aside(p, failed);
     }
-    if feature.is_none() || failure.is_some() {
+    if (!use_proxy && feature.is_none()) || failure.is_some() {
+        if let Some(proxy) = proxy.as_deref_mut() {
+            proxy.disable(swap_chain);
+        }
         failed.fetch_add(1, Relaxed);
         if let Some(why) = failure {
             static SAID: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
@@ -2276,6 +2331,12 @@ pub(crate) fn present(
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
+    if use_proxy {
+        // One present of the title's picture: AMD's swap chain calls the
+        // generation inside it and shows both pictures at its own pace.
+        p.show(host, Shown::Kept);
+        return true;
+    }
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
     p.show(host, Shown::Generated(0));

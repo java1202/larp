@@ -4,9 +4,13 @@
 //! it, else FSR 3.1's frame interpolation). It generates one frame to each
 //! of the title's.
 //!
-//! It is driven by hand (`frame-interpolation-api.md`, "Dispatch frame
-//! generation"): AMD's replacement swap chain is not made, since
-//! [`crate::dlssfg`] shows and paces the pictures itself. The configuration
+//! By default it is driven by hand (`frame-interpolation-api.md`, "Dispatch
+//! frame generation"): AMD's replacement swap chain is not made, and
+//! [`crate::dlssfg`] shows and paces the pictures itself. `LARP_FSR_PROXY=1`
+//! opts in to AMD's swap chain ([`Proxy`]; local port of
+//! iceboerg00/larp-amd#18): FidelityFX then calls the generator at each
+//! present and paces the title's and the generated picture itself.
+//! By hand, the configuration
 //! and the preparation name `FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY`
 //! (the generation has no flags), which keeps the
 //! context off the swap chain, as AMD's sample does where it has no
@@ -37,13 +41,21 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource};
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, ID3D12CommandQueue, ID3D12GraphicsCommandList,
+    ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+};
+use windows::Win32::Graphics::Dxgi::{DXGI_SWAP_CHAIN_DESC1, IDXGISwapChain3, IDXGISwapChain4};
 use windows::core::Interface;
 
 use crate::ffx::{self, Header, OK, Resource};
 
 /// `FfxApiCreateContextFramegenerationFlags`.
+const ASYNC_WORKLOADS: u32 = 1 << 0;
 const MOTION_VECTORS_AT_OUTPUT: u32 = 1 << 1;
 const MOTION_VECTORS_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
@@ -51,6 +63,26 @@ const HIGH_DYNAMIC_RANGE: u32 = 1 << 5;
 
 /// `FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY`.
 const NO_SWAP_CHAIN: u32 = 1 << 3;
+
+/// AMD's DX12 frame generation swap chain (`ffx_api_framegeneration_dx12.h`):
+/// its creation for a window, the wait for its presents, and the version of
+/// the headers these are from (4.0.0).
+const CREATE_SWAP_CHAIN_FOR_HWND: u64 = 0x0003_0006;
+const SWAP_CHAIN_WAIT_FOR_PRESENTS: u64 = 0x0003_0007;
+const CREATE_SWAP_CHAIN_VERSION: u64 = 0x0003_000B;
+const SWAP_CHAIN_HEADERS_VERSION: u32 = 4 << 22;
+
+/// `ffxCreateContextDescFrameGenerationSwapChainForHwndDX12`.
+#[repr(C)]
+struct SwapChainForHwnd {
+    header: Header,
+    output: *mut *mut c_void,
+    hwnd: HWND,
+    desc: *const DXGI_SWAP_CHAIN_DESC1,
+    fullscreen_desc: *const c_void,
+    factory: *mut c_void,
+    queue: *mut c_void,
+}
 
 /// `FFX_FRAMEGENERATION_VERSION`: the headers these descriptions are from
 /// (4.0.2).
@@ -293,24 +325,28 @@ impl Context {
         Ok(Context { library, handle, next: AtomicU64::new(0), provider, memory })
     }
 
-    /// Records the generation of the frame before `f`'s picture on `list`;
-    /// Err: the call that failed and its code.
-    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
+    /// Configures the context for `f` and records its preparation on `list`;
+    /// the frame's number. `swap_chain`: AMD's swap chain calls the
+    /// generation itself at the present (`Some(asynchronous)`), else the
+    /// caller records it by hand.
+    fn prepare(&self, list: &ID3D12GraphicsCommandList, f: &Frame, swap_chain: Option<bool>) -> Result<u64, String> {
         let api = ffx::api(self.library).ok_or("no FidelityFX runtime")?;
         let frame = self.next.fetch_add(1, Relaxed);
         let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
         let mut handle = self.handle;
+        let by_hand = swap_chain.is_none();
+        let call_flags = if by_hand { NO_SWAP_CHAIN } else { 0 };
         let configure = Configure {
             header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
             swap_chain: f.swap_chain,
             present_callback: std::ptr::null(),
             present_callback_context: std::ptr::null_mut(),
-            generation_callback: std::ptr::null(),
-            generation_callback_context: std::ptr::null_mut(),
+            generation_callback: if by_hand { std::ptr::null() } else { proxy_generate as *const c_void },
+            generation_callback_context: if by_hand { std::ptr::null_mut() } else { self.handle },
             enabled: true,
-            allow_async: false,
+            allow_async: swap_chain == Some(true),
             hudless: f.hudless.map_or(Resource::NONE, |t| ffx::resource(t, ffx::STATE_COMPUTE_READ)),
-            flags: NO_SWAP_CHAIN,
+            flags: call_flags,
             only_generated: false,
             rect,
             frame,
@@ -329,7 +365,7 @@ impl Context {
                 ffx::Library::Ditto => ffx::DISPATCH_FRAMEGENERATION_PREPARE,
             }),
             frame,
-            flags: NO_SWAP_CHAIN,
+            flags: call_flags,
             list: list.as_raw(),
             render: f.render,
             jitter: f.jitter,
@@ -353,6 +389,16 @@ impl Context {
         if result != OK {
             return Err(format!("the preparation returned FidelityFX {result}"));
         }
+        Ok(frame)
+    }
+
+    /// Records the generation of the frame before `f`'s picture on `list`;
+    /// Err: the call that failed and its code.
+    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
+        let frame = self.prepare(list, f, None)?;
+        let api = ffx::api(self.library).ok_or("no FidelityFX runtime")?;
+        let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
+        let mut handle = self.handle;
         let mut outputs = [Resource::NONE; 4];
         outputs[0] = ffx::resource(f.output, ffx::STATE_UNORDERED_ACCESS);
         let hdr = hdr(f.format);
@@ -376,5 +422,337 @@ impl Context {
             return Err(format!("the generation returned FidelityFX {result}"));
         }
         Ok(())
+    }
+}
+
+/// Called by AMD's swap chain inside its present, with the generation's
+/// description filled in (the back buffer in, its own texture out, the swap
+/// chain's transfer function): passed on to the generator context that the
+/// configuration named. The context outlives the calls: [`Proxy::disable`]
+/// waits for the swap chain's presents before it goes.
+unsafe extern "C" fn proxy_generate(desc: *mut Header, user: *mut c_void) -> u32 {
+    let mut handle = user;
+    let Some(api) = ffx::api(ffx::Library::Amd) else { return ffx::ERROR };
+    // An HDR10 back buffer is described as generation by hand describes
+    // it: its values as they are (no PQ curve, no luminance range). The
+    // swap chain's own description (PQ over the monitor's range) left
+    // blocks of wrong colour in the bright parts of the picture here.
+    let mut described = (0, [0.0; 2]);
+    // SAFETY: the runtime's own description, alive for this call, and a
+    // context it made.
+    let result = unsafe {
+        if !desc.is_null() && (*desc).kind == ffx::DISPATCH_FRAMEGENERATION {
+            let generate = desc.cast::<Generate>();
+            described = ((*generate).transfer, (*generate).luminance);
+            if !proxy_hdr() {
+                (*generate).transfer = TRANSFER_SRGB;
+                (*generate).luminance = [0.0, 0.0];
+            }
+        }
+        (api.dispatch)(&mut handle, desc)
+    };
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| {
+        tracing::info!(
+            result,
+            swap_chain_transfer = described.0,
+            swap_chain_luminance = ?described.1,
+            as_the_swap_chain_describes = proxy_hdr(),
+            "FSR proxy: the first generation called by AMD's swap chain"
+        )
+    });
+    result
+}
+
+/// `LARP_FSR_PROXY=1`: AMD's swap chain is asked for at the swap chain's making.
+fn proxy_wanted() -> bool {
+    std::env::var("LARP_FSR_PROXY").is_ok_and(|v| v.trim() == "1")
+}
+
+/// `LARP_FSR_PROXY_ASYNC=1`: the generation runs on AMD's own compute queue,
+/// beside the title's next frame (off unless asked: not tried here yet).
+fn proxy_async() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_FSR_PROXY_ASYNC").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `LARP_FSR_PROXY_HUDLESS=0`: the colour without the interface is not given
+/// to AMD's swap chain (the interface is then generated with the picture).
+fn proxy_hudless() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_FSR_PROXY_HUDLESS").map_or(true, |v| v.trim() != "0"))
+}
+
+/// `LARP_FSR_PROXY_HDR=1`: an HDR10 back buffer is given to the generation
+/// as AMD's swap chain describes it (the PQ curve over the monitor's
+/// luminance range, a high dynamic range context), not as generation by
+/// hand does (off unless asked: it left blocks of wrong colour here).
+fn proxy_hdr() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_FSR_PROXY_HDR").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The creation flags the proxy adds to [`flags`]: high dynamic range for
+/// an HDR10 back buffer where asked for ([`proxy_hdr`]), and asynchronous
+/// work if asked.
+pub(crate) fn proxy_flags(format: DXGI_FORMAT) -> u32 {
+    let mut flags = 0;
+    if proxy_hdr() && format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active() {
+        flags |= HIGH_DYNAMIC_RANGE;
+    }
+    if proxy_async() {
+        flags |= ASYNC_WORKLOADS;
+    }
+    flags
+}
+
+#[derive(PartialEq, Eq)]
+struct ProxyKey {
+    size: [u32; 2],
+    render: [u32; 2],
+    format: DXGI_FORMAT,
+    flags: u32,
+}
+
+/// How many textures hold the colour without the interface for AMD's swap
+/// chain: it reads the one a frame names at that frame's present and after
+/// (on its own queue with asynchronous work), so the next frames' copies go
+/// into others. AMD's sample turns two; one more for a present still in the
+/// air.
+const HUDLESS_RING: usize = 3;
+
+/// AMD's frame generation swap chain and what it calls: made in place of
+/// the plain swap chain, it presents as that one does until a frame is
+/// prepared for it ([`Proxy::prepare`]).
+pub(crate) struct Proxy {
+    /// The swap chain's context.
+    handle: ffx::Context,
+    generator: Option<(ProxyKey, Context)>,
+    /// The swap chain generates: a frame was prepared and none disabled it since.
+    armed: bool,
+    /// Our copies of the colour without the interface, at rest in the state
+    /// of a shader's read outside the pixel stage, and the next to write.
+    hudless: Vec<ID3D12Resource>,
+    hudless_for: (u64, u32, i32),
+    hudless_next: usize,
+    /// Whether the last frame prepared had one, as last written to the log.
+    hudless_said: Option<bool>,
+}
+
+// SAFETY: the runtime's handles and textures of ours, used by whoever holds
+// the host's presenter (its lock), under `crate::dlssfg`'s lock.
+unsafe impl Send for Proxy {}
+
+impl Proxy {
+    /// AMD's swap chain for `hwnd` on `queue`, like `desc`, if asked for and
+    /// the runtime makes one; none: the caller makes the plain one.
+    pub(crate) fn create(
+        factory: *mut c_void,
+        queue: &ID3D12CommandQueue,
+        hwnd: HWND,
+        desc: &DXGI_SWAP_CHAIN_DESC1,
+    ) -> Option<(IDXGISwapChain3, Proxy)> {
+        if !proxy_wanted() {
+            return None;
+        }
+        if desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM && desc.Format != DXGI_FORMAT_R10G10B10A2_UNORM {
+            tracing::warn!(format = desc.Format.0, "FSR proxy: not made for a swap chain of this format");
+            return None;
+        }
+        if let Err(why) = ffx::prepare(ffx::Library::Amd) {
+            tracing::warn!("FSR proxy: no FidelityFX runtime ({why}); the plain swap chain is made");
+            return None;
+        }
+        let api = ffx::api(ffx::Library::Amd)?;
+        // The provider the fork ran (4.0.0) where the runtime has it, else its own choice.
+        let versions = ffx::versions(ffx::Library::Amd, CREATE_SWAP_CHAIN_FOR_HWND);
+        let named = versions.iter().find(|(_, name)| name.starts_with("4.0.0")).map(|(id, _)| *id);
+        let mut version =
+            CreateVersion { header: Header::new(CREATE_SWAP_CHAIN_VERSION), version: SWAP_CHAIN_HEADERS_VERSION };
+        let mut provider = ffx::OverrideVersion {
+            header: Header { kind: ffx::OVERRIDE_VERSION, next: &mut version.header },
+            version_id: named.unwrap_or(0),
+        };
+        let mut output: *mut c_void = std::ptr::null_mut();
+        let mut request = SwapChainForHwnd {
+            header: Header {
+                kind: CREATE_SWAP_CHAIN_FOR_HWND,
+                next: if named.is_some() { &mut provider.header } else { &mut version.header },
+            },
+            output: &mut output,
+            hwnd,
+            desc,
+            fullscreen_desc: std::ptr::null(),
+            factory,
+            queue: queue.as_raw(),
+        };
+        let mut handle: ffx::Context = std::ptr::null_mut();
+        // SAFETY: a chain of descriptions that live until the call returns;
+        // no allocation callbacks.
+        let result = unsafe { (api.create)(&mut handle, &mut request.header, std::ptr::null()) };
+        if result != OK || output.is_null() || handle.is_null() {
+            tracing::warn!(result, ?versions, "FSR proxy: AMD's swap chain could not be made; the plain one is");
+            return None;
+        }
+        let mut proxy = Proxy {
+            handle,
+            generator: None,
+            armed: false,
+            hudless: Vec::new(),
+            hudless_for: (0, 0, 0),
+            hudless_next: 0,
+            hudless_said: None,
+        };
+        // SAFETY: the runtime returns a reference of ours to its swap chain.
+        let chain = unsafe { IDXGISwapChain4::from_raw(output) }.cast::<IDXGISwapChain3>().ok()?;
+        let provider = ffx::provider(ffx::Library::Amd, &mut proxy.handle).unwrap_or_else(|| "?".to_owned());
+        tracing::info!(
+            %provider,
+            format = desc.Format.0,
+            asynchronous = proxy_async(),
+            hudless = proxy_hudless(),
+            "FSR proxy: AMD's frame generation swap chain is the window's (LARP_FSR_PROXY=1)"
+        );
+        Some((chain, proxy))
+    }
+
+    /// One of our textures like `source` (the frame's colour without the
+    /// interface), the one written longest ago; the caller copies `source`
+    /// into it on its list ([`D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE`]
+    /// before and after). None: not wanted, or `source` is not like the
+    /// swap chain's buffers (`size`, `format`), which AMD's runtime needs.
+    pub(crate) fn hudless_slot(
+        &mut self,
+        source: &ID3D12Resource,
+        size: [u32; 2],
+        format: DXGI_FORMAT,
+        swap_chain: *mut c_void,
+    ) -> Option<ID3D12Resource> {
+        if !proxy_hudless() {
+            return None;
+        }
+        // SAFETY: a live resource.
+        let mut desc = unsafe { source.GetDesc() };
+        let key = (desc.Width, desc.Height, desc.Format.0);
+        if key != (u64::from(size[0]), size[1], format.0) || desc.MipLevels != 1 || desc.DepthOrArraySize != 1 {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!(
+                    its = format_args!("{}x{} format {} mips {}", desc.Width, desc.Height, desc.Format.0, desc.MipLevels),
+                    swap_chain = format_args!("{}x{} format {}", size[0], size[1], format.0),
+                    "FSR proxy: the colour without the interface is not like the swap chain's buffers; not given"
+                )
+            });
+            return None;
+        }
+        if self.hudless.len() != HUDLESS_RING || self.hudless_for != key {
+            // The swap chain may still read the old ones.
+            self.disable(swap_chain);
+            self.hudless.clear();
+            desc.Alignment = 0;
+            desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+            self.hudless = (0..HUDLESS_RING)
+                .map_while(|_| crate::dlssfg::texture(&desc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
+                .collect();
+            self.hudless_for = key;
+            self.hudless_next = 0;
+            if self.hudless.len() != HUDLESS_RING {
+                self.hudless.clear();
+                return None;
+            }
+        }
+        let slot = self.hudless[self.hudless_next].clone();
+        self.hudless_next = (self.hudless_next + 1) % HUDLESS_RING;
+        Some(slot)
+    }
+
+    /// Configures the swap chain's generation for `f` and records the
+    /// frame's preparation on `list`; the swap chain generates at the
+    /// frame's present. `flags`: the context's creation flags.
+    pub(crate) fn prepare(&mut self, list: &ID3D12GraphicsCommandList, f: &Frame, flags: u32) -> Result<(), String> {
+        let key = ProxyKey { size: f.size, render: f.render, format: f.format, flags };
+        if self.generator.as_ref().is_none_or(|(current, _)| *current != key) {
+            // The swap chain may still call the old context.
+            self.disable(f.swap_chain);
+            self.generator = None;
+            let context = Context::make(ffx::Library::Amd, f.size, f.format, f.render, flags)?;
+            tracing::info!(
+                provider = %context.provider,
+                picture = format_args!("{}x{} format {}", f.size[0], f.size[1], f.format.0),
+                render = format_args!("{}x{}", f.render[0], f.render[1]),
+                flags = format_args!("{flags:#x}"),
+                card_memory_mb = context.memory >> 20,
+                "FSR proxy: generator context made"
+            );
+            self.generator = Some((key, context));
+        }
+        let (_, context) = self.generator.as_ref().ok_or("no generator context")?;
+        // After a gap (disabled, or just made) the context's history is of
+        // frames long gone: it starts anew.
+        let f = &Frame { reset: f.reset || !self.armed, ..*f };
+        context.prepare(list, f, Some(flags & ASYNC_WORKLOADS != 0))?;
+        self.armed = true;
+        let hudless = f.hudless.is_some();
+        if self.hudless_said.replace(hudless) != Some(hudless) {
+            tracing::info!(hudless, "FSR proxy: frames prepared with the colour without the interface or without it");
+        }
+        Ok(())
+    }
+
+    /// Whether the swap chain generates at the next present.
+    pub(crate) fn is_armed(&self) -> bool {
+        self.armed
+    }
+
+    /// The swap chain presents the title's frames as they are from here on,
+    /// and what it still had to present of generated frames has been
+    /// presented when this returns: nothing of its then names the generator
+    /// context or our textures.
+    pub(crate) fn disable(&mut self, swap_chain: *mut c_void) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let (Some(api), Some((_, generator))) = (ffx::api(ffx::Library::Amd), self.generator.as_ref()) else { return };
+        let config = Configure {
+            header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
+            swap_chain,
+            present_callback: std::ptr::null(),
+            present_callback_context: std::ptr::null_mut(),
+            generation_callback: std::ptr::null(),
+            generation_callback_context: std::ptr::null_mut(),
+            enabled: false,
+            allow_async: false,
+            hudless: Resource::NONE,
+            flags: 0,
+            only_generated: false,
+            rect: [0; 4],
+            frame: generator.next.fetch_add(1, Relaxed),
+        };
+        let mut handle = generator.handle;
+        let wait = Header::new(SWAP_CHAIN_WAIT_FOR_PRESENTS);
+        // SAFETY: contexts the runtime made and descriptions that live
+        // until the calls return.
+        unsafe {
+            (api.configure)(&mut handle, &config.header);
+            (api.dispatch)(&mut self.handle, &wait);
+        }
+    }
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        let Some(api) = ffx::api(ffx::Library::Amd) else { return };
+        if self.handle.is_null() {
+            return;
+        }
+        let wait = Header::new(SWAP_CHAIN_WAIT_FOR_PRESENTS);
+        // SAFETY: the swap chain's context; its presents are waited for
+        // before it, the generator context and our textures go (the
+        // fields drop after this).
+        unsafe {
+            (api.dispatch)(&mut self.handle, &wait);
+            (api.destroy)(&mut self.handle, std::ptr::null());
+        }
     }
 }
